@@ -699,6 +699,10 @@ bool LibraryCallKit::try_to_inline(int predicate) {
     return inline_intpoly_mult_25519();
   case vmIntrinsics::_intpoly_square_25519:
     return inline_intpoly_square_25519();
+  case vmIntrinsics::_intpoly_mult_P384:
+    return inline_intpoly_mult_P384();
+  case vmIntrinsics::_intpoly_square_P384:
+    return inline_intpoly_square_P384();
   case vmIntrinsics::_encodeISOArray:
   case vmIntrinsics::_encodeByteISOArray:
     return inline_encodeISOArray(false);
@@ -3654,12 +3658,10 @@ bool LibraryCallKit::inline_native_jvm_commit() {
  * oop threadObj = Thread::threadObj();
  * oop vthread = java_lang_Thread::vthread(threadObj);
  * traceid tid;
- * bool pinVirtualThread;
  * bool excluded;
  * if (vthread != threadObj) {  // i.e. current thread is virtual
  *   tid = java_lang_Thread::tid(vthread);
  *   u2 vthread_epoch_raw = java_lang_Thread::jfr_epoch(vthread);
- *   pinVirtualThread = VMContinuations;
  *   excluded = vthread_epoch_raw & excluded_mask;
  *   if (!excluded) {
  *     traceid current_epoch = JfrTraceIdEpoch::current_generation();
@@ -3671,13 +3673,11 @@ bool LibraryCallKit::inline_native_jvm_commit() {
  * } else {
  *   tid = java_lang_Thread::tid(threadObj);
  *   u2 thread_epoch_raw = java_lang_Thread::jfr_epoch(threadObj);
- *   pinVirtualThread = false;
  *   excluded = thread_epoch_raw & excluded_mask;
  * }
  * oop event_writer = JNIHandles::resolve_non_null(h_event_writer);
  * traceid tid_in_event_writer = getField(event_writer, "threadID");
  * if (tid_in_event_writer != tid) {
- *   setField(event_writer, "pinVirtualThread", pinVirtualThread);
  *   setField(event_writer, "excluded", excluded);
  *   setField(event_writer, "threadID", tid);
  * }
@@ -3754,10 +3754,6 @@ bool LibraryCallKit::inline_native_getEventWriter() {
 
   // Load the tid field from the vthread object.
   Node* vthread_tid = load_field_from_object(vthread, "tid", "J");
-
-  // Continuation support determines if a virtual thread should be pinned.
-  Node* global_addr = makecon(TypeRawPtr::make((address)&VMContinuations));
-  Node* continuation_support = make_load(control(), global_addr, TypeInt::BOOL, T_BOOLEAN, MemNode::unordered);
 
   // Load the raw epoch value from the vthread.
   Node* vthread_epoch_offset = basic_plus_adr(vthread, java_lang_Thread::jfr_epoch_offset());
@@ -3850,8 +3846,6 @@ bool LibraryCallKit::inline_native_getEventWriter() {
   record_for_igvn(tid);
   PhiNode* exclusion = new PhiNode(vthread_compare_rgn, TypeInt::CHAR);
   record_for_igvn(exclusion);
-  PhiNode* pinVirtualThread = new PhiNode(vthread_compare_rgn, TypeInt::BOOL);
-  record_for_igvn(pinVirtualThread);
 
   // Update control and phi nodes.
   vthread_compare_rgn->init_req(_true_path, _gvn.transform(exclude_compare_rgn));
@@ -3864,8 +3858,6 @@ bool LibraryCallKit::inline_native_getEventWriter() {
   tid->init_req(_false_path, thread_obj_tid);
   exclusion->init_req(_true_path, vthread_is_excluded);
   exclusion->init_req(_false_path, threadObj_is_excluded);
-  pinVirtualThread->init_req(_true_path, continuation_support);
-  pinVirtualThread->init_req(_false_path, _gvn.intcon(0));
 
   // Update branch state.
   set_control(_gvn.transform(vthread_compare_rgn));
@@ -3887,8 +3879,6 @@ bool LibraryCallKit::inline_native_getEventWriter() {
   Node* const event_writer_tid_field = field_address_from_object(event_writer, "threadID", "J", false);
   // Get the field offset to, conditionally, store an updated exclusion value later.
   Node* const event_writer_excluded_field = field_address_from_object(event_writer, "excluded", "Z", false);
-  // Get the field offset to, conditionally, store an updated pinVirtualThread value later.
-  Node* const event_writer_pin_field = field_address_from_object(event_writer, "pinVirtualThread", "Z", false);
 
   RegionNode* event_writer_tid_compare_rgn = new RegionNode(PATH_LIMIT);
   record_for_igvn(event_writer_tid_compare_rgn);
@@ -3908,9 +3898,6 @@ bool LibraryCallKit::inline_native_getEventWriter() {
   // True path, tid is not equal, need to update the tid in the event writer.
   Node* tid_is_not_equal = _gvn.transform(new IfTrueNode(iff_tid_not_equal));
   record_for_igvn(tid_is_not_equal);
-
-  // Store the pin state to the event writer.
-  store_to_memory(tid_is_not_equal, event_writer_pin_field, _gvn.transform(pinVirtualThread), T_BOOLEAN, MemNode::unordered);
 
   // Store the exclusion state to the event writer.
   Node* excluded_bool = _gvn.transform(new URShiftINode(_gvn.transform(exclusion), excluded_shift));
@@ -5390,14 +5377,9 @@ bool LibraryCallKit::should_bail_out_on_non_ref_arrays(const TypeAryPtr* src_typ
   }
 
   // We now know that src and dest are proper array pointers.
-  const bool src_maybe_flat = !src_type->is_not_flat();
-  const bool dest_maybe_flat = !dest_ary_klass_type->is_not_flat();
 
   // We could have abstract flat value class arrays whose layout we don't know. Bail out.
-  const bool can_src_be_abstract_flat_value_class_array = src_maybe_flat && !src_type->elem()->is_valueklassptr();
-  const bool can_dest_be_abstract_flat_value_class_array = dest_maybe_flat &&
-                                                           !dest_ary_klass_type->elem()->as_instklassptr()->instance_klass()->is_value_klass();
-  if (can_src_be_abstract_flat_value_class_array || can_dest_be_abstract_flat_value_class_array) {
+  if (src_type->can_be_abstract_flat_array() || dest_ary_klass_type->can_be_abstract_flat_array()) {
     return true;
   }
 
@@ -5410,9 +5392,7 @@ bool LibraryCallKit::should_bail_out_on_non_ref_arrays(const TypeAryPtr* src_typ
     return false;
   }
 
-  const bool can_src_be_flat_with_oops = src_maybe_flat && src_type->elem()->value_klass()->contains_oops();
-  const bool can_dest_be_flat_with_oops = dest_maybe_flat && dest_ary_klass_type->elem()->as_instklassptr()->instance_klass()->as_value_klass()->contains_oops();
-  if (can_src_be_flat_with_oops || can_dest_be_flat_with_oops) {
+  if (src_type->maybe_flat_array_with_oops() || dest_ary_klass_type->maybe_flat_array_with_oops()) {
     return true;
   }
 
@@ -6248,6 +6228,48 @@ void LibraryCallKit::copy_to_clone(Node* obj, Node* alloc_obj, Node* obj_size, b
   }
 }
 
+// When we require GC barriers, we need different array copy stubs for reference and flat arrays:
+// - Non-Flat array: Use the regular oop array copy stubs.
+// - Flat array:
+//   - Unknown layout: We cannot select a suitable stub to handle all layouts correctly -> slow path.
+//   - Known layout + no embedded oops: Use raw copy stub (no barriers needed).
+//   - Known layout + embedded oops: Slow path because there is no fast copy oop-aware stub.
+bool LibraryCallKit::should_emit_flat_array_guard_for_clone(const TypeOopPtr* obj_type) {
+  if (!UseArrayFlattening) {
+    return false;
+  }
+
+  BarrierSetC2* bs = BarrierSet::barrier_set()->barrier_set_c2();
+  if (!bs->array_copy_requires_gc_barriers(true, T_OBJECT, true, false, BarrierSetC2::Expansion)) {
+    // No barriers required.
+    return false;
+  }
+
+  if (!obj_type->can_be_value_array()) {
+    // Not a value class array.
+    return false;
+  }
+
+  const TypeAryPtr* ary_ptr = obj_type->isa_aryptr();
+  if (ary_ptr == nullptr) {
+    // Not known to be an array and thus unknown whether it's a flat array. Go to slow path when we have a flat array
+    // at runtime.
+    return true;
+  }
+
+  if (ary_ptr->is_not_flat()) {
+    // Not a flat array.
+    return false;
+  }
+
+  if (!ary_ptr->is_flat()) {
+    // We cannot select the correct copy stub when we don't know the flatness. Go to slow path when we have a flat array
+    // at runtime. The non-flat array will choose the T_OBJECT copy in that case.
+    return true;
+  }
+  return ary_ptr->maybe_flat_array_with_oops(); // We don't have a stub that handles embedded oops correctly
+}
+
 //------------------------inline_native_clone----------------------------
 // protected native Object java.lang.Object.clone();
 //
@@ -6360,13 +6382,7 @@ bool LibraryCallKit::inline_native_clone(bool is_virtual) {
       PreserveJVMState pjvms(this);
       set_control(array_ctl);
 
-      BarrierSetC2* bs = BarrierSet::barrier_set()->barrier_set_c2();
-      const TypeAryPtr* ary_ptr = obj_type->isa_aryptr();
-      if (UseArrayFlattening && bs->array_copy_requires_gc_barriers(true, T_OBJECT, true, false, BarrierSetC2::Expansion) &&
-          obj_type->can_be_value_array() &&
-          (ary_ptr == nullptr || (!ary_ptr->is_not_flat() && (!ary_ptr->is_flat() || ary_ptr->elem()->value_klass()->contains_oops())))) {
-        // Flat value type array may have object field that would require a
-        // write barrier. Conservatively, go to slow path.
+      if (should_emit_flat_array_guard_for_clone(obj_type)) {
         generate_fair_guard(flat_array_test(obj), slow_region);
       }
 
@@ -9492,6 +9508,70 @@ bool LibraryCallKit::inline_intpoly_square_25519() {
 
   Node* call = make_runtime_call(RC_LEAF | RC_NO_FP,
                                  OptoRuntime::intpoly_square_25519_Type(),
+                                 stubAddr, stubName, TypePtr::BOTTOM,
+                                 a_start, r_start);
+  return true;
+}
+
+bool LibraryCallKit::inline_intpoly_mult_P384() {
+  address stubAddr;
+  const char *stubName;
+  assert(UseIntPolyP384Intrinsics, "need intpolyP384 intrinsics support");
+  assert(callee()->signature()->size() == 3, "intpoly_mult_P384 has %d parameters", callee()->signature()->size());
+  stubAddr = StubRoutines::intpoly_mult_P384();
+  stubName = "intpoly_mult_P384";
+
+  if (!stubAddr) return false;
+  null_check_receiver();  // null-check receiver
+  if (stopped())  return true;
+
+  Node* a = argument(1);
+  Node* b = argument(2);
+  Node* r = argument(3);
+
+  a = must_be_not_null(a, true);
+  b = must_be_not_null(b, true);
+  r = must_be_not_null(r, true);
+
+  Node* a_start = array_element_address(a, intcon(0), T_LONG);
+  assert(a_start, "a array is null");
+  Node* b_start = array_element_address(b, intcon(0), T_LONG);
+  assert(b_start, "b array is null");
+  Node* r_start = array_element_address(r, intcon(0), T_LONG);
+  assert(r_start, "r array is null");
+
+  Node* call = make_runtime_call(RC_LEAF | RC_NO_FP,
+                                 OptoRuntime::intpoly_mult_P384_Type(),
+                                 stubAddr, stubName, TypePtr::BOTTOM,
+                                 a_start, b_start, r_start);
+  return true;
+}
+
+bool LibraryCallKit::inline_intpoly_square_P384() {
+  address stubAddr;
+  const char *stubName;
+  assert(UseIntPolyP384Intrinsics, "need intpolyP384 intrinsics support");
+  assert(callee()->signature()->size() == 2, "intpoly_mult_P384 has %d parameters", callee()->signature()->size());
+  stubAddr = StubRoutines::intpoly_square_P384();
+  stubName = "intpoly_square_P384";
+
+  if (!stubAddr) return false;
+  null_check_receiver();  // null-check receiver
+  if (stopped())  return true;
+
+  Node* a = argument(1);
+  Node* r = argument(2);
+
+  a = must_be_not_null(a, true);
+  r = must_be_not_null(r, true);
+
+  Node* a_start = array_element_address(a, intcon(0), T_LONG);
+  assert(a_start, "a array is null");
+  Node* r_start = array_element_address(r, intcon(0), T_LONG);
+  assert(r_start, "r array is null");
+
+  Node* call = make_runtime_call(RC_LEAF | RC_NO_FP,
+                                 OptoRuntime::intpoly_square_P384_Type(),
                                  stubAddr, stubName, TypePtr::BOTTOM,
                                  a_start, r_start);
   return true;
